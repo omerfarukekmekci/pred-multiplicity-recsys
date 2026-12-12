@@ -27,8 +27,14 @@ os.environ.setdefault("CUBLAS_WORKSPACE_CONFIG", ":4096:8")
 
 import argparse
 import json
+import shutil
 import subprocess
 import time
+import warnings
+
+# RecBole 1.2 calls pandas/torch APIs that newer versions deprecate; the
+# warnings are harmless and drown out the training log.
+warnings.filterwarnings("ignore", category=FutureWarning, module=r"recbole\.")
 
 import numpy as np
 import pandas as pd
@@ -40,6 +46,7 @@ from recbole.config import Config
 from recbole.data import create_dataset, data_preparation
 from recbole.utils import get_model, get_trainer, init_logger, init_seed
 
+from common import perturb
 from common.paths import ROOT
 from common.recbole_data import ensure_recbole_files, load_split
 
@@ -109,16 +116,31 @@ def git_commit():
         return None
 
 
-def run(family, model_name, dataset_name, seed, overrides=None):
+def run(family, model_name, dataset_name, seed, overrides=None, perturbation=None):
+    """Train one model. perturbation=(method, n) deletes n training interactions first
+    (see common/perturb.py) and writes to <Model>/del-<method>-n<n>/seed<seed>/ instead."""
     files = config_files(family, model_name)
     settings = {}
     for f in files:
         settings.update(yaml.safe_load(f.read_text()) or {})
     settings.update(overrides or {})
-    data_path, rb_dataset = ensure_recbole_files(
-        dataset_name, FORMATS[family], settings.get("MAX_ITEM_LIST_LENGTH", 50))
+    max_len = settings.get("MAX_ITEM_LIST_LENGTH", 50)
 
-    run_dir = ROOT / family / "runs" / dataset_name / model_name / f"seed{seed}"
+    split = load_split(dataset_name)
+    run_dir = ROOT / family / "runs" / dataset_name / model_name
+    deleted, data_tag = None, None
+    if perturbation:
+        method, n = perturbation
+        rows = perturb.choose(dataset_name, split["train"], method, n, seed, max_len)
+        deleted = split["train"].iloc[rows]
+        data_tag = perturb.tag(method, n, seed)
+        data_path, rb_dataset = ensure_recbole_files(
+            dataset_name, FORMATS[family], max_len, perturb.apply(split, rows), data_tag)
+        run_dir = run_dir / perturb.run_tag(method, n)
+    else:
+        data_path, rb_dataset = ensure_recbole_files(dataset_name, FORMATS[family], max_len)
+
+    run_dir = run_dir / f"seed{seed}"
     run_dir.mkdir(parents=True, exist_ok=True)
     config = Config(model=model_name, dataset=rb_dataset, config_file_list=[str(f) for f in files],
                     config_dict={**(overrides or {}), "data_path": str(data_path), "seed": seed,
@@ -147,7 +169,8 @@ def run(family, model_name, dataset_name, seed, overrides=None):
     model.load_state_dict(checkpoint["state_dict"])
     model.load_other_parameter(checkpoint.get("other_parameter"))
 
-    split = load_split(dataset_name)
+    # Mask the unperturbed history even for perturbed runs, so both rank the same
+    # candidate items and their rank lists can be compared.
     histories = {"valid": [split["train"]], "test": [split["train"], split["valid"]]}
     metrics = {}
     for name, loader in (("valid", valid_data), ("test", test_data)):
@@ -163,13 +186,20 @@ def run(family, model_name, dataset_name, seed, overrides=None):
     (run_dir / "run_info.json").write_text(json.dumps({
         "family": family, "model": model_name, "dataset": dataset_name, "seed": seed,
         "best_epoch_checkpoint": os.path.basename(trainer.saved_model_file),
+        "perturbation": None if perturbation is None else {
+            "method": perturbation[0], "n": perturbation[1],
+            "deleted": deleted.to_dict(orient="records")},
         "git_commit": git_commit(),
         "versions": {"recbole": recbole.__version__, "torch": torch.__version__, "numpy": np.__version__},
         "config": config.final_config_dict,
     }, indent=2, default=str))
 
+    if data_tag:
+        # perturbed copies are ~200 MB each and are rebuilt from the cached deletions in seconds
+        shutil.rmtree(data_path / rb_dataset, ignore_errors=True)
+
     test = metrics["test"]
-    print(f"[{family}/{model_name}/{dataset_name}/seed{seed}] test NDCG@10={test['ndcg@10']:.4f} "
+    print(f"[{family}/{model_name}/{dataset_name}/{run_dir.parent.name}/seed{seed}] test NDCG@10={test['ndcg@10']:.4f} "
           f"HR@10={test['hit@10']:.4f} MRR={test['mrr']:.4f} ({train_seconds:.0f}s) -> {run_dir}")
     return metrics
 
@@ -181,7 +211,11 @@ def cli(family):
     parser.add_argument("--seeds", type=int, nargs="+", default=[0])
     parser.add_argument("--set", nargs="*", default=[], metavar="KEY=VALUE",
                         help="override config values, e.g. --set epochs=2 learning_rate=0.002")
+    parser.add_argument("--perturb", choices=perturb.METHODS,
+                        help="delete training interactions before training (Oh et al., 2022)")
+    parser.add_argument("--n_delete", type=int, default=1, help="how many interactions --perturb deletes")
     args = parser.parse_args()
     overrides = {k: yaml.safe_load(v) for k, v in (item.split("=", 1) for item in args.set)}
+    perturbation = (args.perturb, args.n_delete) if args.perturb else None
     for seed in args.seeds:
-        run(family, args.model, args.dataset, seed, overrides)
+        run(family, args.model, args.dataset, seed, overrides, perturbation)

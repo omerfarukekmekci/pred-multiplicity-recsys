@@ -49,16 +49,22 @@ def _write_sequential(split, out, name, max_len):
             f.close()
 
 
-def ensure_recbole_files(dataset, fmt, max_len=50):
-    """Write the files once and return (data_path, recbole_dataset_name)."""
+def ensure_recbole_files(dataset, fmt, max_len=50, split=None, tag=None):
+    """Write the files once and return (data_path, recbole_dataset_name).
+
+    split and tag are for perturbed data: the given split is written under a
+    name that ends in the tag, next to the unperturbed files.
+    """
     name = dataset if fmt == "general" else f"{dataset}_seq{max_len}"
+    if tag:
+        name = f"{name}__{tag}"
     root = processed_dir(dataset) / "recbole"
     out = root / name
     if not out.exists():
         # write into a temporary folder so an interrupted run never leaves partial files
         tmp = root / f"{name}.tmp"
         tmp.mkdir(parents=True, exist_ok=True)
-        split = load_split(dataset)
+        split = split if split is not None else load_split(dataset)
         if fmt == "general":
             _write_general(split, tmp, name)
         else:
